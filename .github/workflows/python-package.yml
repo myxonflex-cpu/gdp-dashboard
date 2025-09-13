@@ -1,0 +1,171 @@
+"""
+cot_hedging_program.py
+
+Creates a COT "Hedging Program" style chart:
+ - Top: futures price (daily)
+ - Bottom: COT Hedging Oscillator (area: green above 0, red below 0)
+
+Usage:
+  1) Prepare a CSV file with at least these columns:
+       Date, Price, CommLong, CommShort, OpenInterest
+     - Date in YYYY-MM-DD format
+     - Price is the daily closing futures price (or front-month continuous series)
+     - CommLong / CommShort are the "Commercial" (hedger) long/short positions from COT
+     - OpenInterest optional but recommended
+
+  2) Run:
+       python cot_hedging_program.py --csv path/to/your_cot_with_price.csv
+     or let script attempt to load price from yfinance if --symbol provided and CSV only contains COT.
+
+Dependencies:
+  pip install pandas matplotlib numpy yfinance
+
+Author: example
+"""
+
+import argparse
+import os
+import sys
+from datetime import datetime
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+# Optional: yfinance for price fetch if the CSV lacks price column
+try:
+    import yfinance as yf
+    HAS_YFINANCE = True
+except Exception:
+    HAS_YFINANCE = False
+
+
+def load_csv(path):
+    df = pd.read_csv(path, parse_dates=['Date'])
+    df = df.sort_values('Date').set_index('Date')
+    return df
+
+
+def fetch_price(symbol, start, end):
+    if not HAS_YFINANCE:
+        raise RuntimeError("yfinance not installed. Install with: pip install yfinance")
+    sr = yf.download(symbol, start=start.strftime('%Y-%m-%d'), end=(end + pd.Timedelta(days=1)).strftime('%Y-%m-%d'))
+    if sr.empty:
+        raise RuntimeError(f"No price data found for symbol {symbol}")
+    # use Adjusted Close if exists, otherwise Close
+    if 'Adj Close' in sr.columns:
+        price = sr['Adj Close']
+    else:
+        price = sr['Close']
+    price.index = pd.to_datetime(price.index)
+    price.name = 'Price'
+    return price
+
+
+def compute_cot_oscillator(df, comm_long_col='CommLong', comm_short_col='CommShort', oi_col='OpenInterest', smooth_window=5):
+    """
+    Compute a hedging oscillator:
+      HedgerNet = CommShort - CommLong  (hedgers typically short when hedging; we take net hedger position)
+      HedgerNetPct = HedgerNet / OpenInterest * 100  (percent of OI)
+    Then smooth with EMA or moving average and center to zero.
+    """
+    if comm_long_col not in df.columns or comm_short_col not in df.columns:
+        raise ValueError(f"CSV must contain '{comm_long_col}' and '{comm_short_col}' columns")
+
+    # Net hedger position (positive means net short if CommShort > CommLong)
+    df = df.copy()
+    df['HedgerNet'] = df[comm_short_col] - df[comm_long_col]
+
+    if oi_col in df.columns and df[oi_col].notna().any():
+        # normalize by open interest if available
+        df['HedgerNetPct'] = df['HedgerNet'] / df[oi_col] * 100
+        raw = df['HedgerNetPct']
+    else:
+        # fallback: normalize by total commercial positions to avoid scale differences
+        df['CommTotal'] = df[comm_short_col] + df[comm_long_col]
+        df['HedgerNetPct'] = df['HedgerNet'] / df['CommTotal'] * 100
+        raw = df['HedgerNetPct']
+
+    # Smooth the series - use exponential moving average for responsiveness
+    df['HedgerOsc'] = raw.ewm(span=smooth_window, adjust=False).mean()
+
+    # Optionally center around zero (z-score) — keep as-is so positive/negative interpretable
+    return df
+
+
+def plot_cot_hedging(df, price_col='Price', oscillator_col='HedgerOsc', title='COT Hedging Program'):
+    # Prepare figure with two stacked subplots (price and oscillator)
+    fig, (ax_price, ax_osc) = plt.subplots(2, 1, figsize=(12, 7), sharex=True,
+                                           gridspec_kw={'height_ratios': [2.5, 1]})
+    fig.suptitle(title, fontsize=14)
+
+    # Price plot
+    ax_price.plot(df.index, df[price_col], linewidth=1.25)
+    ax_price.set_ylabel('Price')
+    ax_price.grid(True, linestyle=':', alpha=0.5)
+
+    # Oscillator area: green above zero, red below
+    osc = df[oscillator_col].fillna(0)
+    ax_osc.axhline(0, color='black', linewidth=0.8)
+    ax_osc.fill_between(df.index, osc, 0, where=(osc >= 0), interpolate=True)
+    ax_osc.fill_between(df.index, osc, 0, where=(osc < 0), interpolate=True)
+    ax_osc.set_ylabel('Hedger Osc (%)')
+    ax_osc.set_xlabel('Date')
+    ax_osc.grid(True, linestyle=':', alpha=0.5)
+
+    # Improve x-axis date formatting
+    fig.autofmt_xdate()
+    plt.tight_layout(rect=[0, 0.03, 1, 0.96])
+    return fig
+
+
+def main():
+    p = argparse.ArgumentParser(description='COT Hedging Program chart generator')
+    p.add_argument('--csv', required=True, help='Path to CSV containing Date and COT columns (see header docs)')
+    p.add_argument('--price-column', default='Price', help='Column name in CSV containing price (optional)')
+    p.add_argument('--comm-long', default='CommLong', help='Commercial long column name')
+    p.add_argument('--comm-short', default='CommShort', help='Commercial short column name')
+    p.add_argument('--open-interest', default='OpenInterest', help='Open interest column name (optional)')
+    p.add_argument('--smooth', type=int, default=5, help='Smoothing window (span for EMA)')
+    p.add_argument('--symbol', default=None, help='If CSV lacks price, fetch price with this yfinance ticker symbol')
+    p.add_argument('--out', default='cot_hedging_chart.png', help='Output image filename')
+    args = p.parse_args()
+
+    if not os.path.exists(args.csv):
+        print(f"CSV file not found: {args.csv}", file=sys.stderr)
+        sys.exit(1)
+
+    df = load_csv(args.csv)
+
+    # If price missing in CSV and symbol provided, try to fetch price
+    if args.price_column not in df.columns:
+        if args.symbol:
+            start = df.index.min()
+            end = df.index.max()
+            print(f"Fetching price for {args.symbol} from {start.date()} to {end.date()} via yfinance...")
+            price_series = fetch_price(args.symbol, start, end)
+            # align and merge
+            df = df.join(price_series, how='left')
+            # try filling forward/back
+            df['Price'] = df['Price'].fillna(method='ffill').fillna(method='bfill')
+        else:
+            print("Price column not found in CSV and no --symbol provided to fetch price.", file=sys.stderr)
+            sys.exit(1)
+    else:
+        # ensure price column present and numeric
+        df['Price'] = pd.to_numeric(df[args.price_column], errors='coerce')
+
+    # compute oscillator
+    df = compute_cot_oscillator(df, comm_long_col=args.comm_long, comm_short_col=args.comm_short,
+                               oi_col=args.open_interest, smooth_window=args.smooth)
+
+    # Plot
+    fig = plot_cot_hedging(df, price_col='Price', oscillator_col='HedgerOsc',
+                           title='COT Hedging Program')
+
+    # Save
+    fig.savefig(args.out, dpi=150)
+    print(f"Saved chart to {args.out}")
+
+
+if __name__ == '__main__':
+    main()
